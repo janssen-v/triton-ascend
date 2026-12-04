@@ -131,7 +131,7 @@ def _available_vector_cores(fn, device):
     return saved[1]
 
 
-def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=None):
+def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=None, *, lookup_rejected=False):
     """Resolve the automatic launch contract before the ordinary JIT lookup.
 
     ``binding`` optionally collects the argument binding performed here. It is
@@ -180,6 +180,19 @@ def _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=Non
     # Decide before inspecting layouts or compiling anything to discover mode.
     if math.prod(extents) <= _available_vector_cores(fn, device):
         return baseline()
+    if lookup_rejected:
+        from triton.runtime.jit import compute_cache_key
+
+        kernels, cache = fn.device_caches[device][:2]
+        key = compute_cache_key(cache, specialization, _baseline_options(raw_options))
+        binding["baseline_key"] = key
+        bundle = kernels.get(key + ":block_auto")
+        if (isinstance(bundle, BatchKernel) and vars(bundle).get("block_auto_rejected_grid") == extents
+                and key in kernels):
+            # The cached VV frontend rejections are specific to this JIT
+            # specialization and grid. Keep the bundle for hooks and diagnostics.
+            binding["rejected_bundle"] = bundle
+            return dict(kwargs, block_batching_factor="auto", block_batching_grid=extents), grid, None
     arguments = {
         name: _argument(value)
         for (name, value), spec in zip(bound.items(), specialization)
@@ -347,7 +360,8 @@ class _BatchLaunchHandler:
                     # Ordinary JIT still owns binding, cache lookup and launch.
                     return jit_tail(args, _baseline_options(kwargs), grid, warmup, device, stream)
         binding = {}
-        kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding)
+        kwargs, grid, family = _prepare_launch(fn, args, kwargs, grid, warmup, device, backend, binding=binding,
+                                               lookup_rejected=not warmup and type(grid) is tuple)
         if binding and kwargs.get("block_batching_factor", 1) == 1:
             return jit_tail(args, kwargs, grid, warmup, device, stream, bound=binding["bound"],
                             specialization=binding["specialization"], raw_options=_baseline_options(binding["options"]))
@@ -359,6 +373,12 @@ class _BatchLaunchHandler:
         # lifetime; executable handles remain in the native kernel cache.
         if "block_batching_factor" not in fn.arg_names and kwargs.get("block_batching_factor", 1) != 1:
             kwargs = backend.prepare_block_compile_options(kwargs, cache=fn.device_caches[device][1])
+        if "rejected_bundle" in binding:
+            cache = fn.device_caches[device][1]
+            return jit_tail(args, kwargs, grid, warmup, device, stream, bound=binding["bound"],
+                            specialization=binding["specialization"], raw_options=binding["options"],
+                            prepared=binding["rejected_bundle"],
+                            initialize=lambda kernel: initialize_auto_kernel(cache, kernel))
         from .reuse.config import enabled
 
         if enabled():
@@ -376,8 +396,8 @@ class _BatchLaunchHandler:
             if binding:
                 from triton.runtime.jit import compute_cache_key
 
-                baseline_key = compute_cache_key(fn.device_caches[device][1], binding["specialization"],
-                                                 _baseline_options(binding["options"]))
+                baseline_key = binding.get("baseline_key") or compute_cache_key(
+                    cache, binding["specialization"], _baseline_options(binding["options"]))
                 # Ordinary kernels and automatic bundles must never shadow each
                 # other when the same specialization crosses the core boundary.
                 memory_key = baseline_key + ":block_auto"

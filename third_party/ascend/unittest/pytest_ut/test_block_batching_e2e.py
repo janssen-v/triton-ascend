@@ -18,6 +18,14 @@ def pointwise(X, Y, N: tl.constexpr, B: tl.constexpr):
 
 
 @triton.jit
+def scatter_rows(X, ROWS, Y, B: tl.constexpr):
+    row = tl.program_id(0)
+    dst = tl.load(ROWS + row)
+    col = tl.arange(0, B)
+    tl.store(Y + dst * B + col, tl.load(X + row * B + col))
+
+
+@triton.jit
 def grid_values(Y):
     x, y, z = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     gx, gy, gz = tl.num_programs(0), tl.num_programs(1), tl.num_programs(2)
@@ -278,6 +286,26 @@ class TestVV:
         assert kernel.block_auto_selection['reason'] == 'LOWEST_TTIR_SCORE'
         assert kernel.block_auto_selection['selected_factor'] in (2, 4)
         assert_applied(kernel, kernel.block_auto_selection['selected_factor'])
+
+    def test_warm_rejected_scatter_reuses_bundle(self, monkeypatch):
+        from triton.backends.ascend import block_batching
+        from unittest.mock import Mock
+
+        blocks, width = 127, 32
+        x = torch.arange(blocks * width, dtype=torch.float32, device="npu").reshape(blocks, width)
+        rows = torch.arange(blocks - 1, -1, -1, dtype=torch.int32, device="npu")
+        out = torch.empty_like(x)
+        bundle = scatter_rows[(blocks,)](x, rows, out, width)
+        assert bundle.block_auto_rejected_grid == (blocks, 1, 1)
+        inspect = Mock(wraps=block_batching._argument)
+        monkeypatch.setattr(block_batching, "_argument", inspect)
+        out.fill_(-1)
+        assert scatter_rows[(blocks,)](x, rows, out, width, block_batching_factor="auto") is bundle
+        inspect.assert_not_called()
+        assert bundle.last_launch["runtime_status"] == "BASELINE_SELECTED"
+        torch.testing.assert_close(out.cpu(), x.cpu().flip(0), rtol=0, atol=0)
+        scatter_rows[(blocks - 1,)](x, rows, out, width)
+        inspect.assert_called()
 
     def test_small_grid_boundary_and_large_grid_cache_switch(self, monkeypatch):
         from triton.backends.ascend import block_batching

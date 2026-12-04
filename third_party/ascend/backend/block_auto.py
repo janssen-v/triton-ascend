@@ -324,7 +324,14 @@ def _compile_selected(backend, frozen, common, baseline_options, compile_variant
     selection.pop("factor")
     result.block_auto_selection = dict(selection, selected_factor=factor, candidate_plan=plan,
                                        compile_rejections=declines)
-    if any(row.get("cv") for row in selection["candidates"].values()):
+    # VV probes both factors on this grid. If its frontend rejected every
+    # rewrite, neither runtime layouts nor the cost model can select a winner.
+    rows = selection["candidates"]
+    if (factor == 1 and rows.get("unmerged", {}).get("cv") is False and all(
+            row.get("status") == "COMPILE_REJECTED" and _cacheable_candidate(row)
+            for row in (rows.get("a-1_f2", {}), rows.get("a-1_f4", {})))):
+        result.block_auto_rejected_grid = tuple(contract["grid"])
+    if any(row.get("cv") for row in rows.values()):
         result.block_auto_cache_grid = tuple(contract["grid"])
     if "block_auto_data_arguments" in vars(frozen):
         result.block_auto_data_arguments = frozen.block_auto_data_arguments
