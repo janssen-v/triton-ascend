@@ -498,6 +498,21 @@ class TestCompileContextCache(unittest.TestCase):
         self.parse.assert_called_once()
         self.limit.assert_called_once()
 
+    def test_warm_launch_validation_tracks_environment_and_retries(self):
+        validate = self.backend.validate_cached_block_launch
+        key = ("block_auto_launch_context", "specialization")
+        validate({}, (127, 1, 1), self.cache, key)
+        validate({}, (127, 1, 1), self.cache, key)
+        self.parse.assert_called_once()
+        with patch.dict("os.environ", NPU_DEVICE_LIMIT="invalid"):
+            self.limit.side_effect = ValueError("bad limit")
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "bad limit"):
+                    validate({}, (127, 1, 1), self.cache, key)
+        self.assertEqual(self.parse.call_count, 3)
+        self.assertTrue(self.backend.can_reuse_block_compile_options(["X", "N"]))
+        self.assertFalse(self.backend.can_reuse_block_compile_options(["X", "debug"]))
+
     def test_device_cache_clear_and_configuration_changes_refresh(self):
         self.prepare()
         self.prepare(cache={})

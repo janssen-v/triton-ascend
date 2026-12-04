@@ -297,12 +297,24 @@ class TestVV:
         out = torch.empty_like(x)
         bundle = scatter_rows[(blocks,)](x, rows, out, width)
         assert bundle.block_auto_rejected_grid == (blocks, 1, 1)
+        first_report = dict(bundle.last_launch)
+        metadata = Mock(wraps=bundle.baseline.launch_metadata)
+        monkeypatch.setattr(bundle.baseline, "launch_metadata", metadata)
         inspect = Mock(wraps=block_batching._argument)
         monkeypatch.setattr(block_batching, "_argument", inspect)
         out.fill_(-1)
         assert scatter_rows[(blocks,)](x, rows, out, width, block_batching_factor="auto") is bundle
         inspect.assert_not_called()
-        assert bundle.last_launch["runtime_status"] == "BASELINE_SELECTED"
+        assert bundle.last_launch == first_report
+        metadata.assert_called_once()
+        assert metadata.call_args.args[0] == (blocks, 1, 1)
+        with monkeypatch.context() as scoped:
+            run = Mock(side_effect=RuntimeError("launch failed"))
+            scoped.setattr(bundle.baseline, "_run", run)
+            with pytest.raises(RuntimeError, match="launch failed"):
+                scatter_rows[(blocks, 1, 1)](x, rows, out, width)
+            run.assert_called_once()
+            assert bundle.last_launch == first_report
         torch.testing.assert_close(out.cpu(), x.cpu().flip(0), rtol=0, atol=0)
         scatter_rows[(blocks - 1,)](x, rows, out, width)
         inspect.assert_called()

@@ -2081,8 +2081,30 @@ class AscendBackend(BaseBackend):
         from .block_batching_worker import compile_bundle
         return compile_bundle(self, src, options, compile_variant)
 
+    def _block_compile_environment(self):
+        return (os.getpid(), self.target, knobs.ascend.compile_only, knobs.ascend.npu_compiler_path,
+                knobs.cache.dir, os.getenv("NPU_DEVICE_LIMIT"), os.getenv("ASCEND_HOME_PATH"))
+
+    def can_reuse_block_compile_options(self, arg_names):
+        # A formal with a compiler-option name can affect parse_options even
+        # when the ordinary JIT specializes only its type or alignment.
+        return NPUOptions.__dataclass_fields__.keys().isdisjoint(arg_names)
+
+    def validate_cached_block_launch(self, values, grid, cache, launch_key):
+        """Skip option preparation only while its previously validated inputs still match."""
+        environment = self._block_compile_environment()
+        if launch_key is not None and cache.get(launch_key) == environment:
+            return
+        options = dict(values, block_batching_factor="auto", block_batching_grid=grid)
+        options.pop("block_auto_contract", None)
+        self._prepare_block_compile_options(options, cache, environment, launch_key)
+
     def prepare_block_compile_options(self, values, *, cache=None):
         """Resolve hardware inputs in the caller, before any candidate/cache lookup."""
+        environment = self._block_compile_environment() if cache is not None else None
+        return self._prepare_block_compile_options(values, cache, environment)
+
+    def _prepare_block_compile_options(self, values, cache, environment, launch_key=None):
         key = None
         if cache is not None:
             # Only memoize target preparation, never the launch contract or its
@@ -2101,11 +2123,11 @@ class AscendBackend(BaseBackend):
             except SourceNotSerializable:
                 pass  # Preserve the ordinary option validation for exotic inputs.
             else:
-                key = ("block_compile_context", os.getpid(), str(self.target), token, knobs.ascend.compile_only,
-                       knobs.ascend.npu_compiler_path, knobs.cache.dir, os.getenv("NPU_DEVICE_LIMIT"),
-                       os.getenv("ASCEND_HOME_PATH"))
+                key = (environment, token)
                 contexts = cache.get("block_compile_contexts", {})
                 if key in contexts:
+                    if launch_key is not None:
+                        cache[launch_key] = environment
                     return dict(values, block_compile_context=contexts[key])
         options = self.parse_options(dict(values))
         if options.block_compile_context is not None:
@@ -2126,6 +2148,8 @@ class AscendBackend(BaseBackend):
             if len(contexts) >= 16:
                 contexts.clear()
             contexts[key] = context
+            if launch_key is not None:
+                cache[launch_key] = environment
         return dict(values, block_compile_context=context)
 
     def add_stages(self, stages, options, language):
