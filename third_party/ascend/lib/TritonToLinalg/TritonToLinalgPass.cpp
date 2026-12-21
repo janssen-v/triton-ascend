@@ -61,6 +61,7 @@
 #include "triton/Tools/Sys/GetEnv.hpp"
 
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HIVM/IR/CustomOp/DistributedTransformUtils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 
@@ -448,7 +449,7 @@ public:
         failed(convertOperands(op.getTempBuffers(), adaptor.getTempBuffers(),
                                tempBuffers)))
       return failure();
-    bool distributed = isDistributedTypeCustomOp(op);
+    bool distributed = mlir::isDistributedTypeCustomOp(op);
     for (auto [original, converted] :
          llvm::zip_equal(op.getOutputs(), adaptor.getOutputs())) {
       auto tensor = dyn_cast<RankedTensorType>(original.getType());
@@ -467,10 +468,20 @@ public:
     }
     SmallVector<Type> types;
     for (Type type : op->getResultTypes()) {
-      if (auto pointer = dyn_cast<triton::PointerType>(type))
-        type =
-            MemRefType::get({ShapedType::kDynamic}, pointer.getPointeeType());
-      else if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+      if (auto pointer = dyn_cast<triton::PointerType>(type)) {
+        // consume_token forwards the input descriptor, including its offset.
+        // An identity layout would make subsequent tile views start at zero.
+        MemRefLayoutAttrInterface layout;
+        auto symbol =
+            op->template getAttrOfType<StringAttr>(CustomOpT::kSymbolAttrName);
+        if (distributed && !inputs.empty() && symbol &&
+            symbol.getValue().starts_with(hivm::kShmemConsumeToken)) {
+          if (auto input = dyn_cast<MemRefType>(inputs.front().getType()))
+            layout = input.getLayout();
+        }
+        type = MemRefType::get({ShapedType::kDynamic}, pointer.getPointeeType(),
+                               layout);
+      } else if (auto tensor = dyn_cast<RankedTensorType>(type)) {
         if (auto pointer =
                 dyn_cast<triton::PointerType>(tensor.getElementType()))
           type = MemRefType::get(tensor.getShape(), pointer.getPointeeType());
